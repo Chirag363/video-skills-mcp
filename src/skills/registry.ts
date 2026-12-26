@@ -1,14 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { ServerConfig } from "../config.js";
+import { cloneRepo, resolveCloneUrl } from "../git.js";
+import { readHead, resolveInsideRoot } from "../workspaces/safePath.js";
 import { findPreset, SKILL_PRESETS } from "../catalog/presets.js";
 import { InstalledSkill, SkillPreset, VideoEngine } from "../types.js";
 import { discoverSkillDirs, listRelativeFiles, parseSkillMd } from "./parser.js";
-
-const execFileAsync = promisify(execFile);
 
 interface PersistedRegistry {
   version: 1;
@@ -26,7 +24,7 @@ export interface InstallSkillOptions {
 export interface InstallSkillResult {
   installed: InstalledSkill[];
   sourceResolved: string;
-  methodUsed: "npx-skills" | "git-clone" | "local-copy";
+  methodUsed: "git-clone" | "local-copy";
   warnings: string[];
 }
 
@@ -38,59 +36,30 @@ function sanitizeSkillSlug(name: string): string {
     .replace(/^-+|-+$/g, "") || "skill";
 }
 
-function parseGitHubTreeUrl(input: string): {
-  cloneUrl: string;
-  branch?: string;
-  subpath?: string;
-} | null {
-  const treeMatch = input.match(
-    /^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/tree\/([^/]+)\/(.+?)\/?$/i
-  );
-  if (treeMatch) {
-    return {
-      cloneUrl: `https://github.com/${treeMatch[1]}/${treeMatch[2]}.git`,
-      branch: treeMatch[3],
-      subpath: treeMatch[4],
-    };
-  }
-  const repoMatch = input.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
-  if (repoMatch) {
-    return {
-      cloneUrl: `https://github.com/${repoMatch[1]}/${repoMatch[2]}.git`,
-    };
-  }
-  const shorthandMatch = input.match(/^([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+)(?:@(.+))?$/);
-  if (shorthandMatch && !fs.existsSync(input)) {
-    return {
-      cloneUrl: `https://github.com/${shorthandMatch[1]}/${shorthandMatch[2]}.git`,
-    };
-  }
-  return null;
+/** Splits https://github.com/owner/repo/tree/branch/sub/folder into its parts. */
+function splitTreeUrl(input: string): { repo: string; ref?: string; subpath?: string } {
+  const match = input.match(/^(https:\/\/github\.com\/[^/]+\/[^/]+)\/tree\/([^/]+)\/(.+?)\/?$/i);
+  return match ? { repo: match[1], ref: match[2], subpath: match[3] } : { repo: input };
 }
 
-function copyDirRecursive(src: string, dest: string): void {
+/** Copies a skill folder. Links are followed only while they stay inside `root`. */
+function copySkillDir(src: string, dest: string, root = src): void {
   fs.mkdirSync(dest, { recursive: true });
+  const realRoot = fs.realpathSync(root);
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
     if (entry.name === ".git" || entry.name === "node_modules") continue;
-    const srcPath = path.join(src, entry.name);
-    const destPath = path.join(dest, entry.name);
-    if (entry.isDirectory()) {
-      copyDirRecursive(srcPath, destPath);
-    } else if (entry.isFile()) {
-      fs.copyFileSync(srcPath, destPath);
-    } else if (entry.isSymbolicLink()) {
+    let from = path.join(src, entry.name);
+    if (entry.isSymbolicLink()) {
       try {
-        const real = fs.realpathSync(srcPath);
-        const stat = fs.statSync(real);
-        if (stat.isDirectory()) {
-          copyDirRecursive(real, destPath);
-        } else if (stat.isFile()) {
-          fs.copyFileSync(real, destPath);
-        }
+        from = fs.realpathSync(from);
       } catch {
-        // Ignore broken symlinks inside upstream skill repos
+        continue;
       }
+      if (!from.startsWith(realRoot + path.sep) || src.startsWith(from + path.sep)) continue;
     }
+    const stat = fs.statSync(from);
+    if (stat.isDirectory()) copySkillDir(from, path.join(dest, entry.name), root);
+    else if (stat.isFile()) fs.copyFileSync(from, path.join(dest, entry.name));
   }
 }
 
@@ -102,16 +71,73 @@ export class SkillRegistry {
     this.registryFile = path.join(config.skillsDir, "registry.json");
     fs.mkdirSync(config.skillsDir, { recursive: true });
     this.loadAndScan();
+    this.loadBundled();
+  }
+
+  /** Skills shipped with the server are read where they are, and win over an installed copy of the same name. */
+  private loadBundled(): void {
+    const root = this.config.bundledSkillsDir;
+    if (!root || !fs.existsSync(root)) return;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      const dir = path.join(root, entry.name);
+      const skillMdPath = entry.isDirectory() ? this.findSkillMdInDir(dir) : undefined;
+      if (!skillMdPath) continue;
+      const parsed = parseSkillMd(fs.readFileSync(skillMdPath, "utf8"), entry.name);
+      const preset = findPreset(entry.name);
+      this.skills.set(parsed.name.toLowerCase(), {
+        name: parsed.name,
+        description: parsed.description,
+        dir,
+        skillMdPath,
+        source: preset?.repo ?? "bundled",
+        presetId: preset?.id,
+        installedAt: new Date().toISOString(),
+        engineHint: preset?.recommendedEngine ?? parsed.engineHint,
+        files: listRelativeFiles(dir),
+        frontmatter: parsed.frontmatter,
+      });
+    }
+  }
+
+  /** Bundled skills are shared by everyone, so nothing a client installs may take their place. */
+  private isBundled(skill: InstalledSkill): boolean {
+    return path.dirname(skill.dir) !== path.resolve(this.config.skillsDir);
+  }
+
+  /** Installs the presets the operator asked for that are not there yet, one at a time. */
+  public async preinstall(): Promise<void> {
+    for (const id of this.config.preinstallSkills) {
+      const preset = findPreset(id);
+      if (preset && this.listInstalled().some((s) => s.presetId === preset.id)) continue;
+      try {
+        if (!preset) throw new Error("not in the catalog");
+        const { installed } = await this.installSkill({ source: preset.id });
+        console.error(`[video-skills-mcp] Preinstalled ${preset.id} (${installed.length} skills)`);
+      } catch (err) {
+        console.error(`[video-skills-mcp] Could not preinstall "${id}": ${(err as Error).message}`);
+      }
+    }
+  }
+
+  /** A path inside an installed skill. */
+  public resolveSkillPath(skillName: string, relativePath: string): string {
+    const skill = this.getSkill(skillName);
+    if (!skill) {
+      throw new Error(`Skill "${skillName}" is not installed.`);
+    }
+    const resolved = resolveInsideRoot(skill.dir, relativePath);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`"${relativePath}" does not exist in skill "${skill.name}".`);
+    }
+    return resolved;
   }
 
   private loadAndScan(): void {
-    const existingMeta = new Map<string, Partial<InstalledSkill>>();
+    const existingMeta = new Map<string, InstalledSkill>();
     if (fs.existsSync(this.registryFile)) {
       try {
         const raw = JSON.parse(fs.readFileSync(this.registryFile, "utf8")) as PersistedRegistry;
-        for (const [key, value] of Object.entries(raw.skills || {})) {
-          existingMeta.set(key, value);
-        }
+        for (const skill of Object.values(raw.skills || {})) existingMeta.set(path.basename(skill.dir), skill);
       } catch {
         // Recompute from disk if corrupted
       }
@@ -134,10 +160,10 @@ export class SkillRegistry {
 
       const raw = fs.readFileSync(skillMdPath, "utf8");
       const parsed = parseSkillMd(raw, entry.name);
-      const prev = existingMeta.get(parsed.name) || existingMeta.get(entry.name);
+      const prev = existingMeta.get(entry.name);
 
       const record: InstalledSkill = {
-        name: parsed.name,
+        name: prev?.name || parsed.name,
         description: parsed.description,
         dir: skillDir,
         skillMdPath,
@@ -238,24 +264,13 @@ export class SkillRegistry {
     content: string;
     truncated: boolean;
   } {
-    const skill = this.getSkill(skillName);
-    if (!skill) {
-      throw new Error(`Skill "${skillName}" is not installed.`);
+    const resolved = this.resolveSkillPath(skillName, relativeFilePath);
+    if (!fs.statSync(resolved).isFile()) {
+      throw new Error(`"${relativeFilePath}" is a folder.`);
     }
-    const resolved = path.resolve(skill.dir, relativeFilePath);
-    const rootWithSep = skill.dir.endsWith(path.sep) ? skill.dir : skill.dir + path.sep;
-    if (resolved !== skill.dir && !resolved.startsWith(rootWithSep)) {
-      throw new Error(`Path traversal rejected: ${relativeFilePath}`);
-    }
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-      throw new Error(`File "${relativeFilePath}" does not exist in skill "${skill.name}".`);
-    }
-    const buf = fs.readFileSync(resolved);
-    const maxBytes = 128 * 1024;
-    const truncated = buf.byteLength > maxBytes;
-    const content = buf.subarray(0, maxBytes).toString("utf8");
+    const { text: content, truncated } = readHead(resolved, 128 * 1024);
     return {
-      path: path.relative(skill.dir, resolved).split(path.sep).join("/"),
+      path: path.relative(this.getSkill(skillName)!.dir, resolved).split(path.sep).join("/"),
       content,
       truncated,
     };
@@ -264,24 +279,26 @@ export class SkillRegistry {
   public removeSkill(name: string): boolean {
     const skill = this.getSkill(name);
     if (!skill) return false;
+    if (this.isBundled(skill)) {
+      throw new Error(`"${skill.name}" ships with the server and cannot be removed.`);
+    }
     fs.rmSync(skill.dir, { recursive: true, force: true });
     this.skills.delete(skill.name.toLowerCase());
     this.save();
     return true;
   }
 
-  public attachSkillToWorkspace(skillName: string, workspaceRoot: string): {
-    skill: InstalledSkill;
-    attachedPath: string;
-  } {
+  /** Copies a skill into the workspace so its scripts can run there. Without a shell nothing could, so it is only noted. */
+  public attachSkillToWorkspace(skillName: string, workspaceRoot: string): { skill: InstalledSkill } {
     const skill = this.getSkill(skillName);
     if (!skill) {
       throw new Error(`Skill "${skillName}" is not installed.`);
     }
+    if (!this.config.allowUnsafeTools) return { skill };
     const slug = sanitizeSkillSlug(skill.name);
     const agentsDest = path.join(workspaceRoot, ".agents", "skills", slug);
     fs.rmSync(agentsDest, { recursive: true, force: true });
-    copyDirRecursive(skill.dir, agentsDest);
+    copySkillDir(skill.dir, agentsDest);
 
     // Also link under .claude/skills/<slug> for skills that look in .claude/skills
     const claudeParent = path.join(workspaceRoot, ".claude", "skills");
@@ -291,10 +308,10 @@ export class SkillRegistry {
     try {
       fs.symlinkSync(agentsDest, claudeDest, "dir");
     } catch {
-      copyDirRecursive(skill.dir, claudeDest);
+      copySkillDir(skill.dir, claudeDest);
     }
 
-    return { skill, attachedPath: agentsDest };
+    return { skill };
   }
 
   public async installSkill(options: InstallSkillOptions): Promise<InstallSkillResult> {
@@ -323,7 +340,7 @@ export class SkillRegistry {
 
     // Case A: Local directory path
     const localCandidate = path.resolve(resolvedSource);
-    if (fs.existsSync(localCandidate) && fs.statSync(localCandidate).isDirectory()) {
+    if (this.config.allowLocalSources && fs.existsSync(localCandidate) && fs.statSync(localCandidate).isDirectory()) {
       const targetRoot = subpath ? path.join(localCandidate, subpath) : localCandidate;
       const installed = this.ingestSkillDirs(
         targetRoot,
@@ -344,33 +361,26 @@ export class SkillRegistry {
       };
     }
 
+    const tree = splitTreeUrl(resolvedSource);
+    const { cloneUrl } = resolveCloneUrl(this.config, tree.repo);
     const tmpStaging = fs.mkdtempSync(path.join(os.tmpdir(), "video-skill-install-"));
     try {
-      const preferGit = preset?.installMethod === "git-clone";
+      const effectiveSubpath = subpath || tree.subpath;
+      const cloneTarget = path.join(tmpStaging, "repo");
+      await cloneRepo(this.config, cloneUrl, cloneTarget, {
+        ref: tree.ref,
+        token: options.githubToken || this.config.githubToken,
+      });
 
-      // Case B: Try `npx skills add` first when appropriate
-      if (!preferGit) {
-        try {
-          const args = ["--yes", "skills", "add", resolvedSource, "--yes"];
-          if (skillFilter) {
-            args.push("--skill", skillFilter);
-          } else {
-            args.push("--all");
-          }
+      const scanRoot = effectiveSubpath ? resolveInsideRoot(cloneTarget, effectiveSubpath) : cloneTarget;
+      if (!fs.existsSync(scanRoot)) {
+        throw new Error(`Subpath "${effectiveSubpath}" not found in cloned repository.`);
+      }
 
-          await execFileAsync("npx", args, {
-            cwd: tmpStaging,
-            timeout: this.config.commandTimeoutMs,
-            env: {
-              ...process.env,
-              DISABLE_TELEMETRY: "1",
-              DO_NOT_TRACK: "1",
-              CI: "true",
-            },
-          });
-
-          const installed = this.ingestSkillDirs(
-            tmpStaging,
+      let installed = preset?.wholeRepo
+        ? []
+        : this.ingestSkillDirs(
+            scanRoot,
             resolvedSource,
             skillFilter,
             presetId,
@@ -378,91 +388,30 @@ export class SkillRegistry {
             options.force ?? true
           );
 
-          if (installed.length > 0) {
-            return {
-              installed,
-              sourceResolved: resolvedSource,
-              methodUsed: "npx-skills",
-              warnings,
-            };
-          }
-          warnings.push("npx skills add completed but produced no SKILL.md files; falling back to git clone.");
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          warnings.push(`npx skills add fallback triggered: ${msg.slice(0, 240)}`);
-        }
-      }
-
-      // Case C: Shallow git clone fallback (works for OpenMontage, custom repo layouts, or offline npx issues)
-      const parsedGit = parseGitHubTreeUrl(resolvedSource);
-      const cloneUrl = parsedGit?.cloneUrl || resolvedSource;
-      const effectiveSubpath = subpath || parsedGit?.subpath;
-      const branch = parsedGit?.branch;
-
-      const cloneTarget = path.join(tmpStaging, "repo");
-      const token = options.githubToken || this.config.githubToken;
-      const cloneArgs = ["clone", "--depth", "1"];
-      if (branch) {
-        cloneArgs.push("--branch", branch);
-      }
-
-      const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-      let authenticatedUrl = cloneUrl;
-      if (token && cloneUrl.startsWith("https://github.com/")) {
-        authenticatedUrl = cloneUrl.replace(
-          "https://github.com/",
-          `https://x-access-token:${token}@github.com/`
-        );
-      }
-
-      cloneArgs.push(authenticatedUrl, cloneTarget);
-
-      await execFileAsync("git", cloneArgs, {
-        cwd: tmpStaging,
-        timeout: this.config.commandTimeoutMs,
-        env,
-      });
-
-      const scanRoot = effectiveSubpath ? path.join(cloneTarget, effectiveSubpath) : cloneTarget;
-      if (!fs.existsSync(scanRoot)) {
-        throw new Error(`Subpath "${effectiveSubpath}" not found in cloned repository.`);
-      }
-
-      let installed = this.ingestSkillDirs(
-        scanRoot,
-        resolvedSource,
-        skillFilter,
-        presetId,
-        engineOverride,
-        options.force ?? true
-      );
-
       // If repo has no SKILL.md (e.g. a directory repo or tool repo with README.md), synthesize a wrapper SKILL.md
       if (installed.length === 0) {
-        const readmePath = ["README.md", "AGENT_GUIDE.md", "readme.md"]
+        const readmePath = ["AGENT_GUIDE.md", "README.md", "readme.md"]
           .map((f) => path.join(scanRoot, f))
           .find((p) => fs.existsSync(p));
         if (readmePath) {
           const fallbackName = preset?.id || sanitizeSkillSlug(path.basename(cloneUrl, ".git"));
-          const synthDir = path.join(tmpStaging, "synth", fallbackName);
-          copyDirRecursive(scanRoot, synthDir);
           const readmeContent = fs.readFileSync(readmePath, "utf8");
           const synthSkillMd = [
             "---",
             `name: ${fallbackName}`,
-            `description: ${preset?.description || `Imported repository skill from ${resolvedSource}`}`,
+            `description: ${JSON.stringify(preset?.description || `Imported repository skill from ${resolvedSource}`)}`,
             "---",
             "",
             readmeContent,
           ].join("\n");
-          fs.writeFileSync(path.join(synthDir, "SKILL.md"), synthSkillMd, "utf8");
+          fs.writeFileSync(path.join(scanRoot, "SKILL.md"), synthSkillMd, "utf8");
           warnings.push(
-            `Repository had no SKILL.md; wrapped ${path.basename(readmePath)} as SKILL.md for "${fallbackName}".`
+            `Wrapped ${path.basename(readmePath)} as SKILL.md for "${fallbackName}", with the whole repository next to it.`
           );
           installed = this.ingestSkillDirs(
-            synthDir,
+            scanRoot,
             resolvedSource,
-            undefined,
+            fallbackName,
             presetId,
             engineOverride,
             options.force ?? true
@@ -512,11 +461,19 @@ export class SkillRegistry {
         if (!matchesName) continue;
       }
 
-      const slug = sanitizeSkillSlug(parsed.name);
+      let name = parsed.name;
+      const current = this.skills.get(name.toLowerCase());
+      if (current && this.isBundled(current)) {
+        if (!installed.includes(current)) installed.push(current);
+        continue;
+      }
+      // Two catalog skills are both called "video-shotcraft". The second one gets a name of its own.
+      if (current && current.source !== source) name = presetId && presetId !== name ? presetId : `${name}-${sanitizeSkillSlug(source)}`;
+      const slug = sanitizeSkillSlug(name);
       const destDir = path.join(this.config.skillsDir, slug);
       if (fs.existsSync(destDir)) {
         if (!force) {
-          const existing = this.skills.get(parsed.name.toLowerCase());
+          const existing = this.skills.get(name.toLowerCase());
           if (existing) {
             installed.push(existing);
             continue;
@@ -525,18 +482,18 @@ export class SkillRegistry {
         fs.rmSync(destDir, { recursive: true, force: true });
       }
 
-      copyDirRecursive(dir, destDir);
+      copySkillDir(dir, destDir, searchRoot);
       const finalSkillMd = this.findSkillMdInDir(destDir) || path.join(destDir, "SKILL.md");
 
       const record: InstalledSkill = {
-        name: parsed.name,
+        name,
         description: parsed.description,
         dir: destDir,
         skillMdPath: finalSkillMd,
         source,
         presetId,
         installedAt: new Date().toISOString(),
-        engineHint: engineOverride && engineOverride !== "custom" ? engineOverride : parsed.engineHint,
+        engineHint: engineOverride ?? parsed.engineHint,
         files: listRelativeFiles(destDir),
         frontmatter: parsed.frontmatter,
       };
