@@ -4,15 +4,17 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { promisify } from "node:util";
 import { ServerConfig } from "../config.js";
+import { cloneRepo, resolveCloneUrl } from "../git.js";
+import { fetchPublic } from "../net.js";
 import { SkillRegistry } from "../skills/registry.js";
 import { StagedAsset, VideoBrief, WorkspaceManifest } from "../types.js";
 import { analyzeRepo } from "./repoAnalyzer.js";
-import { resolveInsideRoot, sanitizeFilename } from "./safePath.js";
+import { readHead, resolveIdDir, resolveInsideRoot, sanitizeFilename } from "./safePath.js";
 
 const execFileAsync = promisify(execFile);
+const MAX_EDIT_BYTES = 5 * 1024 * 1024;
 
 export interface AssetInput {
   name: string;
@@ -20,6 +22,9 @@ export interface AssetInput {
   base64?: string;
   textContent?: string;
   mimeType?: string;
+  role?: "asset" | "reference";
+  /** A file on this machine. Only for stdio. */
+  localPath?: string;
 }
 
 export interface CreateAssetWorkspaceOptions {
@@ -56,6 +61,15 @@ function inferMimeAndKind(filename: string, explicitMime?: string): {
     ".mp4": { mimeType: "video/mp4", kind: "video" },
     ".webm": { mimeType: "video/webm", kind: "video" },
     ".mov": { mimeType: "video/quicktime", kind: "video" },
+    ".m4v": { mimeType: "video/mp4", kind: "video" },
+    ".mkv": { mimeType: "video/x-matroska", kind: "video" },
+    ".avi": { mimeType: "video/x-msvideo", kind: "video" },
+    ".m4a": { mimeType: "audio/mp4", kind: "audio" },
+    ".aac": { mimeType: "audio/aac", kind: "audio" },
+    ".flac": { mimeType: "audio/flac", kind: "audio" },
+    ".srt": { mimeType: "application/x-subrip", kind: "text" },
+    ".vtt": { mimeType: "text/vtt", kind: "text" },
+    ".ass": { mimeType: "text/x-ssa", kind: "text" },
     ".mp3": { mimeType: "audio/mpeg", kind: "audio" },
     ".wav": { mimeType: "audio/wav", kind: "audio" },
     ".ogg": { mimeType: "audio/ogg", kind: "audio" },
@@ -74,26 +88,27 @@ function inferMimeAndKind(filename: string, explicitMime?: string): {
   return { mimeType: explicitMime || "application/octet-stream", kind: "other" };
 }
 
-function normalizeRepoUrl(input: string): { displayUrl: string; cloneUrl: string } {
-  const trimmed = input.trim();
-  // Local git repo path (useful for tests & local bare repos)
-  if (fs.existsSync(trimmed) || trimmed.startsWith("file://")) {
-    return { displayUrl: trimmed, cloneUrl: trimmed };
+/** Bytes used by a folder; 0 when it does not exist. */
+export function folderSize(dir: string): number {
+  let total = 0;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true, recursive: true })) {
+    if (entry.isFile()) {
+      total += fs.lstatSync(path.join(entry.parentPath, entry.name), { throwIfNoEntry: false })?.size ?? 0;
+    }
   }
-  // GitHub shorthand owner/repo
-  const shorthand = trimmed.match(/^([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+)$/);
-  if (shorthand) {
-    const url = `https://github.com/${shorthand[1]}/${shorthand[2]}`;
-    return { displayUrl: url, cloneUrl: `${url}.git` };
-  }
-  // Strip any credentials from displayUrl
-  const displayUrl = trimmed.replace(/\/\/[^/@]+@/, "//");
-  return { displayUrl, cloneUrl: trimmed };
+  return total;
+}
+
+/** Decodes piece by piece, so the decoded file is never in memory as a whole. */
+function* decodeBase64(data: string): Generator<Buffer> {
+  const step = 4 * 64 * 1024;
+  const clean = data.slice(/^data:[^,]*,/.exec(data.slice(0, 200))?.[0].length ?? 0).replace(/\s+/g, "");
+  for (let i = 0; i < clean.length; i += step) yield Buffer.from(clean.slice(i, i + step), "base64");
 }
 
 function sanitizeWorkspaceId(id?: string): string {
   if (id) {
-    const cleaned = id.trim().replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 64);
+    const cleaned = id.trim().replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^[-_]+/, "").slice(0, 64);
     if (cleaned.length >= 2) return cleaned;
   }
   return `ws-${crypto.randomBytes(4).toString("hex")}`;
@@ -108,7 +123,29 @@ export class WorkspaceManager {
   }
 
   private manifestPath(workspaceId: string): string {
-    return path.join(this.config.workspacesDir, workspaceId, "manifest.json");
+    return path.join(resolveIdDir(this.config.workspacesDir, workspaceId), "manifest.json");
+  }
+
+  /** Marks a workspace as in use, so cleanup counts from the last change. */
+  private touch(workspaceId: string): void {
+    const now = new Date();
+    fs.utimesSync(this.manifestPath(workspaceId), now, now);
+  }
+
+  public lastUsed(workspaceId: string): number {
+    return fs.statSync(this.manifestPath(workspaceId)).mtimeMs;
+  }
+
+  private freeBytes(): number {
+    return this.config.maxDataBytes - folderSize(this.config.workspacesDir) - folderSize(this.config.rendersDir);
+  }
+
+  public assertQuota(incomingBytes = 0): void {
+    if (incomingBytes > this.freeBytes()) {
+      throw new Error(
+        `Storage limit reached (${(this.config.maxDataBytes / 1024 ** 3).toFixed(1)} GB). Delete old workspaces with delete_workspace.`
+      );
+    }
   }
 
   private saveManifest(manifest: WorkspaceManifest): void {
@@ -130,18 +167,28 @@ export class WorkspaceManager {
     if (!fs.existsSync(file)) {
       throw new Error(`Workspace "${workspaceId}" not found.`);
     }
-    return JSON.parse(fs.readFileSync(file, "utf8")) as WorkspaceManifest;
+    const manifest = JSON.parse(fs.readFileSync(file, "utf8")) as WorkspaceManifest;
+    // Agents can write files here, so locations come from the id and never from the file.
+    const rootDir = path.dirname(file);
+    return {
+      ...manifest,
+      id: workspaceId,
+      rootDir,
+      assetsDir: path.join(rootDir, "assets"),
+      videoDir: path.join(rootDir, "video"),
+      repoDir: manifest.repoDir && path.join(rootDir, "repo"),
+    };
   }
 
   public listWorkspaces(): WorkspaceManifest[] {
     if (!fs.existsSync(this.config.workspacesDir)) return [];
     const results: WorkspaceManifest[] = [];
     for (const entry of fs.readdirSync(this.config.workspacesDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || !/^[a-zA-Z0-9]/.test(entry.name)) continue;
       const mPath = this.manifestPath(entry.name);
       if (fs.existsSync(mPath)) {
         try {
-          results.push(JSON.parse(fs.readFileSync(mPath, "utf8")) as WorkspaceManifest);
+          results.push(this.getWorkspace(entry.name));
         } catch {
           // Skip invalid manifest
         }
@@ -151,7 +198,7 @@ export class WorkspaceManager {
   }
 
   public deleteWorkspace(workspaceId: string): boolean {
-    const wsDir = resolveInsideRoot(this.config.workspacesDir, workspaceId);
+    const wsDir = resolveIdDir(this.config.workspacesDir, workspaceId);
     if (!fs.existsSync(wsDir)) return false;
     fs.rmSync(wsDir, { recursive: true, force: true });
     return true;
@@ -164,7 +211,8 @@ export class WorkspaceManager {
     options: CreateAssetWorkspaceOptions
   ): Promise<WorkspaceManifest> {
     const id = sanitizeWorkspaceId(options.workspaceId);
-    const rootDir = resolveInsideRoot(this.config.workspacesDir, id);
+    const rootDir = resolveIdDir(this.config.workspacesDir, id);
+    this.assertQuota();
     if (fs.existsSync(rootDir)) {
       throw new Error(`Workspace "${id}" already exists.`);
     }
@@ -216,46 +264,27 @@ export class WorkspaceManager {
     options: CreateRepoWorkspaceOptions
   ): Promise<WorkspaceManifest> {
     const id = sanitizeWorkspaceId(options.workspaceId);
-    const rootDir = resolveInsideRoot(this.config.workspacesDir, id);
+    const rootDir = resolveIdDir(this.config.workspacesDir, id);
+    this.assertQuota();
     if (fs.existsSync(rootDir)) {
       throw new Error(`Workspace "${id}" already exists.`);
     }
 
+    const { displayUrl, cloneUrl } = resolveCloneUrl(this.config, options.repoUrl);
     const assetsDir = path.join(rootDir, "assets");
     const videoDir = path.join(rootDir, "video");
     const repoDir = path.join(rootDir, "repo");
     fs.mkdirSync(assetsDir, { recursive: true });
     fs.mkdirSync(videoDir, { recursive: true });
 
-    const { displayUrl, cloneUrl } = normalizeRepoUrl(options.repoUrl);
-    const token = options.githubToken || this.config.githubToken;
-
-    let effectiveCloneUrl = cloneUrl;
-    if (token && cloneUrl.startsWith("https://github.com/")) {
-      effectiveCloneUrl = cloneUrl.replace(
-        "https://github.com/",
-        `https://x-access-token:${token}@github.com/`
-      );
-    }
-
-    const cloneArgs = ["clone", "--depth", "1"];
-    if (options.ref) {
-      cloneArgs.push("--branch", options.ref);
-    }
-    cloneArgs.push(effectiveCloneUrl, repoDir);
-
     try {
-      await execFileAsync("git", cloneArgs, {
-        cwd: rootDir,
-        timeout: this.config.commandTimeoutMs,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      await cloneRepo(this.config, cloneUrl, repoDir, {
+        ref: options.ref,
+        token: options.githubToken || this.config.githubToken,
       });
     } catch (err) {
       fs.rmSync(rootDir, { recursive: true, force: true });
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      // Redact any token from error message
-      const safeMsg = token ? rawMsg.replaceAll(token, "***") : rawMsg;
-      throw new Error(`Failed to clone repository "${displayUrl}": ${safeMsg}`);
+      throw new Error(`Failed to clone repository "${displayUrl}": ${(err as Error).message}`);
     }
 
     let commitSha: string | undefined;
@@ -364,94 +393,131 @@ export class WorkspaceManager {
   }
 
   public async stageAsset(workspaceId: string, input: AssetInput): Promise<StagedAsset> {
-    const manifest = this.getWorkspace(workspaceId);
-    const safeName = sanitizeFilename(input.name);
-    const destPath = resolveInsideRoot(manifest.assetsDir, safeName);
-
-    let sizeBytes: number;
+    let content: Readable;
     let source: StagedAsset["source"];
-    let sourceRef: string | undefined;
-    let detectedMime = input.mimeType;
+    let mimeType = input.mimeType;
 
     if (input.url) {
-      const response = await fetch(input.url, {
-        signal: AbortSignal.timeout(30_000),
+      const response = await fetchPublic(input.url, {
+        timeoutMs: this.config.commandTimeoutMs,
+        allowPrivate: this.config.allowLocalSources,
       });
-      if (!response.ok) {
-        throw new Error(`Failed to fetch asset URL (${response.status}): ${input.url}`);
-      }
-      const contentLength = Number(response.headers.get("content-length") || "0");
-      if (contentLength > this.config.maxAssetDownloadBytes) {
-        throw new Error(
-          `Asset exceeds max download size (${Math.round(this.config.maxAssetDownloadBytes / (1024 * 1024))} MB).`
-        );
-      }
-
-      const maxBytes = this.config.maxAssetDownloadBytes;
-      const tmpPath = `${destPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.part`;
-      let downloaded = 0;
-
-      try {
-        if (!response.body) {
-          fs.writeFileSync(tmpPath, Buffer.alloc(0));
-        } else {
-          const byteLimiter = new Transform({
-            transform(chunk: Buffer, _encoding, callback) {
-              downloaded += chunk.byteLength;
-              if (downloaded > maxBytes) {
-                callback(new Error("Downloaded asset exceeds size limit."));
-                return;
-              }
-              callback(null, chunk);
-            },
-          });
-          const sourceStream = Readable.fromWeb(response.body as unknown as WebReadableStream);
-          const outStream = fs.createWriteStream(tmpPath);
-          await pipeline(sourceStream, byteLimiter, outStream);
-        }
-        fs.renameSync(tmpPath, destPath);
-      } catch (err) {
-        fs.rmSync(tmpPath, { force: true });
-        throw err;
-      }
-
-      sizeBytes = downloaded;
+      content = response;
       source = "url";
-      sourceRef = input.url;
-      detectedMime = detectedMime || response.headers.get("content-type")?.split(";")[0];
+      mimeType ??= response.headers["content-type"]?.split(";")[0];
     } else if (input.base64 !== undefined) {
-      const cleaned = input.base64.replace(/^data:[^;]+;base64,/, "");
-      const buffer = Buffer.from(cleaned, "base64");
-      fs.writeFileSync(destPath, buffer);
-      sizeBytes = buffer.byteLength;
+      content = Readable.from(decodeBase64(input.base64));
       source = "base64";
     } else if (input.textContent !== undefined) {
-      const buffer = Buffer.from(input.textContent, "utf8");
-      fs.writeFileSync(destPath, buffer);
-      sizeBytes = buffer.byteLength;
+      content = Readable.from([Buffer.from(input.textContent, "utf8")]);
       source = "text";
+    } else if (input.localPath !== undefined && this.config.allowLocalSources) {
+      content = fs.createReadStream(path.resolve(input.localPath));
+      source = "file";
     } else {
       throw new Error("Asset input must specify one of: url, base64, or textContent.");
     }
+    return this.storeAsset(workspaceId, input.name, content, {
+      source,
+      sourceRef: input.url,
+      mimeType,
+      role: input.role,
+    });
+  }
 
-    const { mimeType, kind } = inferMimeAndKind(safeName, detectedMime);
+  /** Streams a file into the workspace. A partial or oversized file never replaces an existing one. */
+  public async storeAsset(
+    workspaceId: string,
+    name: string,
+    content: Readable,
+    details: Pick<StagedAsset, "source"> & Partial<Pick<StagedAsset, "sourceRef" | "mimeType" | "role">>
+  ): Promise<StagedAsset> {
+    const role = details.role ?? "asset";
+    const folder = role === "reference" ? "references" : "assets";
+    const safeName = sanitizeFilename(name);
+    let sizeBytes = 0;
+    let destPath: string;
+    let tmpPath: string | undefined;
+
+    try {
+      this.assertQuota();
+      const dir = path.join(this.getWorkspace(workspaceId).rootDir, folder);
+      fs.mkdirSync(dir, { recursive: true });
+      destPath = resolveInsideRoot(dir, safeName);
+      tmpPath = `${destPath}.${crypto.randomBytes(4).toString("hex")}.part`;
+      const limit = details.source === "url" ? this.config.maxAssetDownloadBytes : this.config.maxUploadBytes;
+      const maxBytes = Math.min(limit, this.freeBytes());
+      const limiter = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          sizeBytes += chunk.byteLength;
+          if (sizeBytes > maxBytes) {
+            callback(new Error(maxBytes < limit ? "Not enough storage left for this file. Delete old workspaces with delete_workspace." : `Asset exceeds size limit (${Math.round(maxBytes / 1024 ** 2)} MB).`));
+          } else {
+            callback(null, chunk);
+          }
+        },
+      });
+      await pipeline(content, limiter, fs.createWriteStream(tmpPath));
+      fs.renameSync(tmpPath, destPath);
+    } catch (err) {
+      // An upload shares its connection with the reply that will carry this error.
+      if (details.source !== "upload") content.destroy();
+      if (tmpPath) fs.rmSync(tmpPath, { force: true });
+      throw err;
+    }
 
     const record: StagedAsset = {
       name: safeName,
-      relativePath: `assets/${safeName}`,
-      kind,
+      relativePath: `${folder}/${safeName}`,
+      ...inferMimeAndKind(safeName, details.mimeType),
       sizeBytes,
-      mimeType,
-      source,
-      sourceRef,
+      source: details.source,
+      sourceRef: details.sourceRef,
+      role,
       addedAt: new Date().toISOString(),
     };
-
-    manifest.assets = manifest.assets.filter((a) => a.name !== safeName);
+    // Read again: another upload may have finished while this one was streaming.
+    const manifest = this.getWorkspace(workspaceId);
+    manifest.assets = manifest.assets.filter((a) => a.relativePath !== record.relativePath);
     manifest.assets.push(record);
     this.saveManifest(manifest);
-
     return record;
+  }
+
+  /** Puts a finished result into assets/, so a composition can use it.  */
+  public addResult(workspaceId: string, name: string, file: string): StagedAsset {
+    const manifest = this.getWorkspace(workspaceId);
+    const safeName = sanitizeFilename(name);
+    const dest = resolveInsideRoot(manifest.assetsDir, safeName);
+    this.assertQuota();
+    fs.rmSync(dest, { force: true });
+    fs.copyFileSync(file, dest, fs.constants.COPYFILE_FICLONE);
+    const record: StagedAsset = {
+      name: safeName,
+      relativePath: `assets/${safeName}`,
+      ...inferMimeAndKind(safeName),
+      sizeBytes: fs.statSync(dest).size,
+      source: "job",
+      role: "asset",
+      addedAt: new Date().toISOString(),
+    };
+    manifest.assets = [...manifest.assets.filter((a) => a.relativePath !== record.relativePath), record];
+    this.saveManifest(manifest);
+    return record;
+  }
+
+  /** Copies part of an installed skill, such as a recipe's source project, into the workspace. */
+  public copySkillFiles(workspaceId: string, skillName: string, sourcePath: string, destPath: string): string[] {
+    const manifest = this.getWorkspace(workspaceId);
+    const source = this.skillRegistry.resolveSkillPath(skillName, sourcePath);
+    const dest = resolveInsideRoot(manifest.rootDir, destPath);
+    if (dest === path.resolve(manifest.rootDir)) throw new Error("Choose a destination folder, such as video/shots/01.");
+    this.assertQuota();
+    fs.cpSync(source, dest, { recursive: true });
+    this.touch(workspaceId);
+    return fs.statSync(dest).isDirectory()
+      ? this.listFiles(workspaceId, destPath)
+      : [path.relative(manifest.rootDir, dest)];
   }
 
   public listFiles(workspaceId: string, subdir = ".", maxFiles = 300): string[] {
@@ -494,11 +560,9 @@ export class WorkspaceManager {
       throw new Error(`File not found in workspace: "${relativePath}"`);
     }
 
-    const buf = fs.readFileSync(full);
-    const maxBytes = 256 * 1024;
-    let truncated = buf.byteLength > maxBytes;
-    const text = buf.subarray(0, maxBytes).toString("utf8");
-    const lines = text.split(/\r?\n/);
+    const head = readHead(full, 256 * 1024);
+    let truncated = head.truncated;
+    const lines = head.text.split(/\r?\n/);
 
     let slice = lines;
     if (startLine !== undefined || endLine !== undefined) {
@@ -524,7 +588,9 @@ export class WorkspaceManager {
     const manifest = this.getWorkspace(workspaceId);
     const full = resolveInsideRoot(manifest.rootDir, relativePath);
     fs.mkdirSync(path.dirname(full), { recursive: true });
+    this.assertQuota(Buffer.byteLength(content));
     fs.writeFileSync(full, content, "utf8");
+    this.touch(workspaceId);
     const stat = fs.statSync(full);
     return {
       path: path.relative(manifest.rootDir, full).split(path.sep).join("/"),
@@ -544,6 +610,7 @@ export class WorkspaceManager {
     if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
       throw new Error(`File not found in workspace: "${relativePath}"`);
     }
+    if (fs.statSync(full).size > MAX_EDIT_BYTES) throw new Error(`"${relativePath}" is too large to edit.`);
     const original = fs.readFileSync(full, "utf8");
     if (!original.includes(findText)) {
       throw new Error(`Target text not found in "${relativePath}".`);
@@ -557,10 +624,11 @@ export class WorkspaceManager {
       updated = parts.join(replaceText);
     } else {
       replacements = 1;
-      updated = original.replace(findText, replaceText);
+      updated = original.replace(findText, () => replaceText);
     }
 
     fs.writeFileSync(full, updated, "utf8");
+    this.touch(workspaceId);
     return {
       path: path.relative(manifest.rootDir, full).split(path.sep).join("/"),
       replacements,
