@@ -12,13 +12,17 @@ export interface SkillPreset {
   description: string;
   repo: string;
   repoUrl: string;
-  installMethod: "npx-skills" | "git-clone";
   skillFlag?: string;
   subpath?: string;
+  /** Install the whole repository as one skill, for projects whose skills need the code next to them. */
+  wholeRepo?: boolean;
   recommendedEngine: VideoEngine;
   categories: string[];
-  supportsRepoMode: boolean;
-  supportsAssetMode: boolean;
+  license: string;
+  /** What it needs besides this server, and anything to know before using it. */
+  notes?: string;
+  /** Rendered end to end with this server. */
+  tested: boolean;
   isCatalogReference?: boolean;
 }
 
@@ -56,6 +60,11 @@ export interface VideoBrief {
   websiteUrl?: string;
   styleNotes?: string;
   brand?: BrandKit;
+  audience?: string;
+  features?: string[];
+  callToAction?: string;
+  music?: string;
+  claims?: Array<{ claim: string; source: string }>;
   extra?: Record<string, unknown>;
 }
 
@@ -65,8 +74,10 @@ export interface StagedAsset {
   kind: "image" | "video" | "audio" | "font" | "svg" | "text" | "other";
   sizeBytes: number;
   mimeType: string;
-  source: "url" | "base64" | "text" | "repo" | "local";
+  source: "url" | "base64" | "text" | "repo" | "upload" | "job" | "file";
   sourceRef?: string;
+  /** References guide the style only. They are kept out of assets/ so they cannot end up in the video. */
+  role?: "asset" | "reference";
   addedAt: string;
 }
 
@@ -114,6 +125,8 @@ export interface VideoMetadata {
   height?: number;
   fps?: number;
   codec?: string;
+  audioCodec?: string;
+  hasAudio?: boolean;
   sizeBytes: number;
 }
 
@@ -124,16 +137,28 @@ export interface KeyframeArtifact {
   url?: string;
 }
 
+export interface AudioTrack {
+  path: string;
+  startSec?: number;
+  volume?: number;
+  loop?: boolean;
+}
+
 export interface RenderJob {
   id: string;
   workspaceId: string;
   engine: VideoEngine;
+  /** Set for processing jobs, such as "trim" or "compress". */
+  operation?: string;
   status: RenderStatus;
   createdAt: string;
   startedAt?: string;
   completedAt?: string;
+  renderSeconds?: number;
   command: string;
   outputPath: string;
+  /** For clients of this server: GET it with the same key. */
+  downloadPath: string;
   downloadUrl?: string;
   previewUrl?: string;
   cloudUrl?: string;
@@ -141,5 +166,6 @@ export interface RenderJob {
   metadata?: VideoMetadata;
   keyframes: KeyframeArtifact[];
   logs: string[];
+  note?: string;
   error?: string;
 }
