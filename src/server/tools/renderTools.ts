@@ -1,49 +1,36 @@
 import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { ServerConfig } from "../../config.js";
 import { scaffoldVideoProject } from "../../render/engines.js";
 import { RenderJobManager } from "../../render/runner.js";
+import { mediaType } from "../../render/storage.js";
 import { WorkspaceManager } from "../../workspaces/manager.js";
+import { errorResult, jobView, jsonResult } from "./results.js";
 
-function jsonResult(data: unknown) {
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
-  };
-}
-
-function errorResult(err: unknown) {
-  const message = err instanceof Error ? err.message : String(err);
-  return {
-    isError: true as const,
-    content: [{ type: "text" as const, text: `Error: ${message}` }],
-  };
-}
-
-const engineEnum = z.enum([
-  "hyperframes",
-  "remotion",
-  "html-playwright",
-  "openmontage",
-  "ffmpeg",
-  "custom",
-]);
+const MAX_INLINE_BYTES = 1_500_000;
+const SAFE_ENGINES = ["hyperframes", "html-playwright"] as const;
+const ALL_ENGINES = [...SAFE_ENGINES, "remotion", "openmontage", "ffmpeg", "custom"] as const;
 
 export function registerRenderTools(
   server: McpServer,
   workspaces: WorkspaceManager,
-  renderJobs: RenderJobManager
+  renderJobs: RenderJobManager,
+  config: ServerConfig
 ): void {
+  const engineEnum = z.enum(config.allowUnsafeTools ? ALL_ENGINES : SAFE_ENGINES);
+
   server.registerTool(
     "scaffold_video_project",
     {
       title: "Scaffold Video Project",
       description:
-        "Initialize starter files inside a workspace's `video/` folder for the chosen rendering engine (`hyperframes`, `remotion`, `html-playwright`, `openmontage`, `ffmpeg`).",
+        "Initialize starter files inside a workspace's `video/` folder for the chosen rendering engine.",
       inputSchema: {
         workspaceId: z.string().min(1),
         engine: engineEnum.describe("Target video rendering engine."),
-        width: z.number().int().positive().optional(),
-        height: z.number().int().positive().optional(),
+        width: z.number().int().min(16).max(3840).optional(),
+        height: z.number().int().min(16).max(3840).optional(),
         fps: z.number().int().min(1).max(120).optional(),
         durationSec: z.number().positive().max(600).optional(),
         overwrite: z.boolean().optional().describe("Overwrite existing starter files if present (default false)."),
@@ -52,7 +39,7 @@ export function registerRenderTools(
     async (params) => {
       try {
         const ws = workspaces.getWorkspace(params.workspaceId);
-        const result = scaffoldVideoProject(ws, {
+        const result = scaffoldVideoProject(config, ws, {
           engine: params.engine,
           width: params.width,
           height: params.height,
@@ -68,31 +55,66 @@ export function registerRenderTools(
   );
 
   server.registerTool(
+    "check_video_project",
+    {
+      title: "Check HyperFrames Project",
+      description:
+        "Run HyperFrames' checks on a project: lint, runtime errors, layout and text contrast. Fix every error before rendering.",
+      inputSchema: {
+        workspaceId: z.string().min(1),
+        projectDir: z.string().optional().describe("Project folder inside video/ (default: video/ itself)."),
+      },
+    },
+    async ({ workspaceId, projectDir }) => {
+      try {
+        return jsonResult(await renderJobs.checkProject(workspaceId, projectDir));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     "start_render_job",
     {
       title: "Start Video Render Job",
       description:
-        "Render the workspace's video composition to MP4 asynchronously. Returns job status, local file path, HTTP download/preview URLs, optional cloud URL (if S3/R2 configured), and auto-extracted QA keyframes upon completion.",
+        "Render the workspace's video to MP4 in the background. Get the person's approval of the storyboard first. Poll get_render_job for the result.",
       inputSchema: {
         workspaceId: z.string().min(1),
         engine: engineEnum,
+        projectDir: z.string().optional().describe("hyperframes only: project folder inside video/ (default: video/ itself)."),
+        quality: z.enum(["draft", "delivery"]).optional().describe("'draft' is for checking and is drawn at half size or lower quality (default 'delivery')."),
+        audio: z
+          .object({
+            path: z.string().min(1).describe("Audio file in the workspace, e.g. 'assets/music.mp3', or a job id."),
+            startSec: z.number().min(0).optional().describe("Where in the track to start (default 0)."),
+            volume: z.number().min(0).max(2).optional().describe("1 keeps the original level (default)."),
+            loop: z.boolean().optional().describe("Repeat a track that is shorter than the video."),
+          })
+          .optional()
+          .describe("One track laid under the whole video, with a fade-out. Replaces sound already in the composition."),
         entryFile: z
           .string()
           .optional()
-          .describe("Entry file inside video/ (e.g. 'index.html' for hyperframes/html-playwright, 'src/index.ts' for remotion)."),
-        compositionId: z
-          .string()
-          .optional()
-          .describe("Remotion composition ID (default 'MainVideo')."),
-        width: z.number().int().positive().optional(),
-        height: z.number().int().positive().optional(),
+          .describe("Entry file inside video/ (default 'index.html')."),
+        width: z.number().int().min(16).max(3840).optional(),
+        height: z.number().int().min(16).max(3840).optional(),
         fps: z.number().int().min(1).max(120).optional(),
         durationSec: z.number().positive().max(600).optional(),
-        customCommand: z
-          .string()
-          .optional()
-          .describe("Required when engine is 'openmontage' or 'custom'. Write output to $OUTPUT_VIDEO_PATH."),
-        extraArgs: z.array(z.string()).optional().describe("Additional CLI flags passed to the underlying engine."),
+        ...(config.allowUnsafeTools
+          ? {
+              compositionId: z
+                .string()
+                .optional()
+                .describe("Remotion composition ID (default 'MainVideo')."),
+              customCommand: z
+                .string()
+                .optional()
+                .describe("Required when engine is 'openmontage' or 'custom'. Write output to $OUTPUT_VIDEO_PATH."),
+              extraArgs: z.array(z.string()).optional().describe("Additional CLI flags passed to the underlying engine."),
+            }
+          : {}),
         waitMs: z
           .number()
           .int()
@@ -105,11 +127,7 @@ export function registerRenderTools(
     async (params) => {
       try {
         const job = await renderJobs.startRender(params);
-        return jsonResult({
-          ...job,
-          mediaToken: undefined,
-          logs: job.logs.slice(-30),
-        });
+        return jsonResult(jobView(job, 30));
       } catch (err) {
         return errorResult(err);
       }
@@ -129,12 +147,7 @@ export function registerRenderTools(
     },
     async ({ jobId, logLines }) => {
       try {
-        const job = renderJobs.getJob(jobId);
-        return jsonResult({
-          ...job,
-          mediaToken: undefined,
-          logs: job.logs.slice(-(logLines ?? 40)),
-        });
+        return jsonResult(jobView(renderJobs.getJob(jobId), logLines ?? 40));
       } catch (err) {
         return errorResult(err);
       }
@@ -156,10 +169,12 @@ export function registerRenderTools(
           id: j.id,
           workspaceId: j.workspaceId,
           engine: j.engine,
+          operation: j.operation,
           status: j.status,
           createdAt: j.createdAt,
           completedAt: j.completedAt,
           outputPath: j.outputPath,
+          downloadPath: j.downloadPath,
           downloadUrl: j.downloadUrl,
           previewUrl: j.previewUrl,
           cloudUrl: j.cloudUrl,
@@ -196,7 +211,7 @@ export function registerRenderTools(
     {
       title: "Inspect Rendered Video Keyframes (Visual QA)",
       description:
-        "Return PNG keyframe images from a completed render job directly as MCP image content blocks so a vision-capable model can visually verify layout, typography, animations, and timing.",
+        "Return small keyframe images from a completed job directly as MCP image content blocks so a vision-capable model can visually verify layout, typography, animations, and timing.",
       inputSchema: {
         jobId: z.string().min(1),
         timestampsSec: z
@@ -245,13 +260,14 @@ export function registerRenderTools(
           },
         ];
 
-        for (const frame of frames) {
-          if (fs.existsSync(frame.localPath)) {
+        for (const frame of frames.slice(0, 8)) {
+          // The whole reply is held in memory, so large stills are left to their download path.
+          if ((fs.statSync(frame.localPath, { throwIfNoEntry: false })?.size ?? Infinity) <= MAX_INLINE_BYTES) {
             const b64 = fs.readFileSync(frame.localPath).toString("base64");
             content.push({
               type: "image",
               data: b64,
-              mimeType: "image/png",
+              mimeType: mediaType(frame.filename),
             });
           }
         }
@@ -262,6 +278,8 @@ export function registerRenderTools(
       }
     }
   );
+
+  if (!config.allowUnsafeTools) return;
 
   server.registerTool(
     "run_workspace_command",

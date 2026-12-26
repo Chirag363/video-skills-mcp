@@ -1,20 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { ServerConfig } from "../../config.js";
+import { RenderJobManager } from "../../render/runner.js";
+import { briefFields } from "./briefTool.js";
 import { WorkspaceManager } from "../../workspaces/manager.js";
-
-function jsonResult(data: unknown) {
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
-  };
-}
-
-function errorResult(err: unknown) {
-  const message = err instanceof Error ? err.message : String(err);
-  return {
-    isError: true as const,
-    content: [{ type: "text" as const, text: `Error: ${message}` }],
-  };
-}
+import { errorResult, jsonResult } from "./results.js";
 
 const assetInputSchema = z.object({
   name: z.string().min(1).describe("Target filename inside assets/, e.g. 'logo.svg' or 'hero.png'."),
@@ -22,6 +12,10 @@ const assetInputSchema = z.object({
   base64: z.string().optional().describe("Base64-encoded binary payload (with or without data: URI prefix)."),
   textContent: z.string().optional().describe("Plain text or SVG XML content to save directly."),
   mimeType: z.string().optional().describe("Optional explicit MIME type."),
+  role: z
+    .enum(["asset", "reference"])
+    .optional()
+    .describe("'reference' is for style inspiration only: it goes to references/ and cannot appear in the video."),
 });
 
 const brandKitSchema = z
@@ -35,13 +29,21 @@ const brandKitSchema = z
   })
   .optional();
 
-export function registerWorkspaceTools(server: McpServer, workspaces: WorkspaceManager): void {
+export function registerWorkspaceTools(
+  server: McpServer,
+  workspaces: WorkspaceManager,
+  renderJobs: RenderJobManager,
+  config: ServerConfig
+): void {
+  const assetInput = config.allowLocalSources
+    ? assetInputSchema.extend({ localPath: z.string().optional().describe("Path of a file on this machine. Best for anything larger than a few KB.") })
+    : assetInputSchema;
   server.registerTool(
     "create_asset_workspace",
     {
-      title: "Create Asset-Driven Video Workspace (Case 1)",
+      title: "Create Asset Workspace",
       description:
-        "Case 1 (Repo-less Conversational Mode): Create an isolated video workspace from conversational content, brief, brand kit, and assets (URLs, base64 images/audio, inline SVG/text) — no GitHub repository required.",
+        "Create an isolated video workspace from conversational content, brief, brand kit, and assets (URLs, base64 images/audio, inline SVG/text) — no GitHub repository required.",
       inputSchema: {
         title: z.string().min(1).describe("Video or product title."),
         tagline: z.string().optional().describe("Short tagline or subtitle."),
@@ -52,7 +54,8 @@ export function registerWorkspaceTools(server: McpServer, workspaces: WorkspaceM
         websiteUrl: z.string().optional().describe("Optional website URL for reference."),
         styleNotes: z.string().optional().describe("Visual style, mood, pacing, or reference notes."),
         brand: brandKitSchema.describe("Optional brand colors, fonts, and tone."),
-        assets: z.array(assetInputSchema).optional().describe("Initial assets to stage in assets/."),
+        ...briefFields,
+        assets: z.array(assetInput).optional().describe("Initial assets to stage in assets/."),
         skills: z
           .array(z.string())
           .optional()
@@ -73,6 +76,11 @@ export function registerWorkspaceTools(server: McpServer, workspaces: WorkspaceM
             websiteUrl: params.websiteUrl,
             styleNotes: params.styleNotes,
             brand: params.brand,
+            audience: params.audience,
+            features: params.features,
+            callToAction: params.callToAction,
+            music: params.music,
+            claims: params.claims,
           },
           assets: params.assets,
           skills: params.skills,
@@ -88,9 +96,9 @@ export function registerWorkspaceTools(server: McpServer, workspaces: WorkspaceM
   server.registerTool(
     "create_repo_workspace",
     {
-      title: "Hydrate GitHub Repo Workspace (Case 2)",
+      title: "Create GitHub Repo Workspace",
       description:
-        "Case 2 (Remote Harness / GitHub MCP Bridge): Shallow-clone a GitHub repository into an isolated workspace on the MCP server, automatically analyze its README, package metadata, brand colors, and visual assets (logos/mascots/screenshots), and prepare a parallel `video/` directory so repo-oriented launch-video skills work even when your harness has no local clone.",
+        "Shallow-clone a GitHub repository into an isolated workspace on the MCP server, automatically analyze its README, package metadata, brand colors, and visual assets (logos/mascots/screenshots), and prepare a parallel `video/` directory so repo-oriented launch-video skills work even when your harness has no local clone.",
       inputSchema: {
         repoUrl: z
           .string()
@@ -111,7 +119,7 @@ export function registerWorkspaceTools(server: McpServer, workspaces: WorkspaceM
         styleNotes: z.string().optional(),
         brand: brandKitSchema,
         extraAssets: z
-          .array(assetInputSchema)
+          .array(assetInput)
           .optional()
           .describe("Optional additional assets to stage alongside repo assets."),
         skills: z
@@ -186,16 +194,46 @@ export function registerWorkspaceTools(server: McpServer, workspaces: WorkspaceM
     {
       title: "Stage Asset into Workspace",
       description:
-        "Add a new asset (logo, screenshot, mascot image, font, audio, SVG, JSON) into a workspace's `assets/` directory from a URL, base64 payload, or inline text.",
+        "Add a new asset (logo, screenshot, mascot image, font, audio, SVG, JSON) into a workspace's `assets/` directory from a URL, an earlier job, or inline text. " +
+        (config.allowLocalSources
+          ? "Use localPath for files on this machine."
+          : `Send files as the body of PUT /v1/workspaces/{workspaceId}/files/{name} with the same bearer key (up to ${config.maxUploadBytes / 1024 ** 2} MB). base64 is only for very small files.`),
       inputSchema: {
         workspaceId: z.string().min(1),
-        asset: assetInputSchema,
+        asset: assetInput.extend({
+          jobId: z.string().optional().describe("Use the result of a finished job, for example a trimmed clip to place in a composition."),
+        }),
       },
     },
     async ({ workspaceId, asset }) => {
       try {
-        const staged = await workspaces.stageAsset(workspaceId, asset);
+        const staged = asset.jobId
+          ? workspaces.addResult(workspaceId, asset.name, renderJobs.resolveInput(workspaceId, asset.jobId))
+          : await workspaces.stageAsset(workspaceId, asset);
         return jsonResult(staged);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "copy_skill_files",
+    {
+      title: "Copy Skill Files into Workspace",
+      description:
+        "Copy a file or folder from an installed skill into the workspace, for example a Motionboard recipe's `source/<video>` project into `video`.",
+      inputSchema: {
+        workspaceId: z.string().min(1),
+        skillName: z.string().min(1),
+        sourcePath: z.string().min(1).describe("Path inside the skill, e.g. 'source/letter-drop-outro'."),
+        destPath: z.string().min(1).describe("Path in the workspace, e.g. 'video' or 'assets/music.mp3'."),
+      },
+    },
+    async ({ workspaceId, skillName, sourcePath, destPath }) => {
+      try {
+        const files = workspaces.copySkillFiles(workspaceId, skillName, sourcePath, destPath);
+        return jsonResult({ workspaceId, destPath, files });
       } catch (err) {
         return errorResult(err);
       }
@@ -206,7 +244,7 @@ export function registerWorkspaceTools(server: McpServer, workspaces: WorkspaceM
     "list_workspaces",
     {
       title: "List Active Workspaces",
-      description: "List all active video workspaces (both Case 1 asset workspaces and Case 2 hydrated repo workspaces).",
+      description: "List all active video workspaces.",
       inputSchema: {},
     },
     async () => {
@@ -231,7 +269,7 @@ export function registerWorkspaceTools(server: McpServer, workspaces: WorkspaceM
     "get_workspace_info",
     {
       title: "Get Workspace Manifest & Repo Analysis",
-      description: "Retrieve the full manifest, brief, staged assets, and (for Case 2) extracted GitHub repo analysis for a workspace.",
+      description: "Retrieve the full manifest, brief, staged assets, and for repo workspaces the extracted GitHub repo analysis for a workspace.",
       inputSchema: {
         workspaceId: z.string().min(1),
       },
@@ -249,14 +287,18 @@ export function registerWorkspaceTools(server: McpServer, workspaces: WorkspaceM
     "delete_workspace",
     {
       title: "Delete Workspace",
-      description: "Delete a workspace and reclaim disk space.",
+      description: "Delete a workspace, its files and its rendered videos.",
       inputSchema: {
         workspaceId: z.string().min(1),
       },
     },
     async ({ workspaceId }) => {
       try {
+        if (renderJobs.isWorkspaceBusy(workspaceId)) {
+          throw new Error("A render is still using this workspace. Cancel it first.");
+        }
         const deleted = workspaces.deleteWorkspace(workspaceId);
+        if (deleted) for (const job of renderJobs.listJobs(workspaceId)) renderJobs.deleteJob(job.id);
         return jsonResult({ workspaceId, deleted });
       } catch (err) {
         return errorResult(err);
