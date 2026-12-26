@@ -16,6 +16,8 @@ describe("WorkspaceManager (Case 1 Asset Mode & Case 2 GitHub Repo Hydration)", 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "video-ws-test-"));
     config = loadConfig(["--data-dir", tmpDir]);
+    config.allowUnsafeTools = true;
+    config.allowLocalSources = true;
     ensureDataDirs(config);
     registry = new SkillRegistry(config);
     manager = new WorkspaceManager(config, registry);

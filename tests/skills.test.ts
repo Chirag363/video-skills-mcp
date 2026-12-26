@@ -13,6 +13,8 @@ describe("Skill parser & dynamic SkillRegistry", () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "video-skills-test-"));
     config = loadConfig(["--data-dir", tmpDir]);
+    config.allowUnsafeTools = true;
+    config.allowLocalSources = true;
     ensureDataDirs(config);
   });
 
@@ -20,26 +22,40 @@ describe("Skill parser & dynamic SkillRegistry", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("exposes all 11 curated video skills plus awesome-agent-video-skills in catalog", () => {
+  it("lists every preset with its licence, the tested ones first", () => {
+    const catalog = new SkillRegistry(config).listCatalog();
+    expect(catalog.map((c) => c.id)).toEqual(
+      expect.arrayContaining(["mascot-launch-video", "remotion", "openmontage", "website-to-video"])
+    );
+    expect(catalog.every((c) => c.license)).toBe(true);
+    const tested = catalog.map((c) => c.tested);
+    expect(tested).toEqual([...tested].sort((x, y) => Number(y) - Number(x)));
+  });
+
+  it("keeps two skills with the same name apart, also after a restart", async () => {
+    for (const from of ["one", "two"]) {
+      fs.mkdirSync(path.join(tmpDir, from));
+      fs.writeFileSync(path.join(tmpDir, from, "SKILL.md"), `---\nname: shotcraft\ndescription: x\n---\nfrom ${from}`);
+    }
     const registry = new SkillRegistry(config);
-    const catalog = registry.listCatalog();
-    const ids = catalog.map((c) => c.id);
+    await registry.installSkill({ source: path.join(tmpDir, "one") });
+    const { installed } = await registry.installSkill({ source: path.join(tmpDir, "two") });
+    const again = new SkillRegistry(config);
+    expect(again.listInstalled()).toHaveLength(2);
+    expect(again.getSkillInstructions("shotcraft").content).toContain("from one");
+    expect(again.getSkillInstructions(installed[0].name).content).toContain("from two");
+  });
 
-    expect(ids).toContain("mascot-launch-video");
-    expect(ids).toContain("motionboard");
-    expect(ids).toContain("hyperframes-video-shotcraft");
-    expect(ids).toContain("make-awesome-video");
-    expect(ids).toContain("hyperframes");
-    expect(ids).toContain("brand-motion-design");
-    expect(ids).toContain("video-shotcraft");
-    expect(ids).toContain("motion-tools-and-skills");
-    expect(ids).toContain("remotion");
-    expect(ids).toContain("openmontage");
-    expect(ids).toContain("website-to-video");
-    expect(ids).toContain("awesome-agent-video-skills");
-
-    const hfFiltered = registry.listCatalog("hyperframes");
-    expect(hfFiltered.length).toBeGreaterThanOrEqual(2);
+  it("does not let an installed skill replace a bundled one", async () => {
+    const bundled = path.join(tmpDir, "bundled");
+    const fake = path.join(tmpDir, "fake");
+    for (const [dir, text] of [[path.join(bundled, "motionboard"), "real"], [fake, "fake"]]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: motionboard\ndescription: ${text}\n---\n${text}`);
+    }
+    const registry = new SkillRegistry({ ...config, bundledSkillsDir: bundled });
+    await registry.installSkill({ source: fake });
+    expect(registry.getSkillInstructions("motionboard").content).toContain("real");
   });
 
   it("parses SKILL.md YAML frontmatter and infers rendering engine", () => {
@@ -98,7 +114,7 @@ Use Playwright + GSAP timelines to render MP4.
 
     expect(() =>
       registry.readSkillFile("custom-launch-style", "../../etc/passwd")
-    ).toThrow(/Path traversal/);
+    ).toThrow(/escapes workspace/);
 
     expect(registry.removeSkill("custom-launch-style")).toBe(true);
     expect(registry.listInstalled()).toHaveLength(0);

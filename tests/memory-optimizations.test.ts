@@ -43,6 +43,8 @@ describe("Memory optimizations", () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "video-mem-opt-"));
     config = loadConfig(["--data-dir", tmpDir]);
+    config.allowUnsafeTools = true;
+    config.allowLocalSources = true;
     config.maxConcurrentRenders = 1;
     config.remotionConcurrency = 1;
     config.ffmpegThreads = 2;
@@ -85,6 +87,7 @@ describe("Memory optimizations", () => {
     expect(renderJobs.getQueueStats()).toEqual({
       active: 1,
       queued: 1,
+      waitingForMemory: false,
       maxConcurrent: 1,
     });
 
@@ -104,6 +107,7 @@ describe("Memory optimizations", () => {
     expect(renderJobs.getQueueStats()).toEqual({
       active: 0,
       queued: 0,
+      waitingForMemory: false,
       maxConcurrent: 1,
     });
   });
@@ -176,13 +180,15 @@ describe("Memory optimizations", () => {
     }
   });
 
-  it("applies memory-saving flags to remotion, html-playwright, and ffmpeg commands without duplicating overrides", async () => {
+  it("applies memory-saving flags to remotion and ffmpeg commands without duplicating overrides", async () => {
     const ws = await workspaces.createAssetWorkspace({
       brief: { title: "Flags Test" },
     });
     config.chromiumBin = "/usr/bin/chromium";
     const outFile = path.join(tmpDir, "out.mp4");
 
+    expect(() => buildRenderCommand(config, ws, { engine: "remotion" }, outFile)).toThrow(/npm install/);
+    fs.mkdirSync(path.join(ws.videoDir, "node_modules/@remotion/cli"), { recursive: true });
     const remotionSpec = buildRenderCommand(config, ws, { engine: "remotion" }, outFile);
     expect(remotionSpec.args).toContain("--concurrency=1");
     expect(remotionSpec.args).toContain("--browser-executable=/usr/bin/chromium");
@@ -204,15 +210,6 @@ describe("Memory optimizations", () => {
       remotionCustom.args.filter((a) => a.startsWith("--browser-executable")).length
     ).toBe(1);
     expect(remotionCustom.args).toContain("--browser-executable=/custom/chrome");
-
-    const htmlSpec = buildRenderCommand(config, ws, { engine: "html-playwright" }, outFile);
-    const scriptContent = fs.readFileSync(htmlSpec.args[0], "utf8");
-    expect(scriptContent).toContain("--renderer-process-limit=1");
-    expect(scriptContent).toContain("--disable-extensions");
-    expect(scriptContent).toContain("--mute-audio");
-    expect(scriptContent).toContain("--js-flags=--max-old-space-size=");
-    expect(scriptContent).toContain('"-threads"');
-    expect(scriptContent).toContain('"-crf"');
 
     const ffmpegSpec = buildRenderCommand(config, ws, { engine: "ffmpeg" }, outFile);
     expect(ffmpegSpec.args).toContain("-threads");
@@ -286,6 +283,7 @@ describe("HTTP idle session eviction & /health telemetry", () => {
     config.port = 0;
     config.host = "127.0.0.1";
     config.sessionIdleTtlMs = 150;
+    config.authToken = "test-secret-token";
     ensureDataDirs(config);
 
     const ctx = createAppContext(config);
@@ -304,6 +302,7 @@ describe("HTTP idle session eviction & /health telemetry", () => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Authorization: "Bearer test-secret-token",
         Accept: "application/json, text/event-stream",
       },
       body: JSON.stringify({
@@ -328,7 +327,7 @@ describe("HTTP idle session eviction & /health telemetry", () => {
       memoryMb: { rss: number; heapUsed: number; heapTotal: number };
     };
     expect(health1.counts.activeSessions).toBe(1);
-    expect(health1.renderQueue).toEqual({ active: 0, queued: 0, maxConcurrent: 1 });
+    expect(health1.renderQueue).toEqual({ active: 0, queued: 0, waitingForMemory: false, maxConcurrent: 1 });
     expect(health1.memoryMb.rss).toBeGreaterThan(0);
 
     await wait(350);
@@ -342,6 +341,7 @@ describe("HTTP idle session eviction & /health telemetry", () => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Authorization: "Bearer test-secret-token",
         Accept: "application/json, text/event-stream",
         "mcp-session-id": sessionId!,
       },

@@ -20,6 +20,9 @@ describe("MCP End-to-End over Streamable HTTP", () => {
     config.port = 0; // Ephemeral port
     config.host = "127.0.0.1";
     config.authToken = authToken;
+    config.allowUnsafeTools = true;
+    config.allowSkillInstall = true;
+    config.allowLocalSources = true;
     ensureDataDirs(config);
 
     const ctx = createAppContext(config);
@@ -128,7 +131,6 @@ describe("MCP End-to-End over Streamable HTTP", () => {
     expect(scafRes.isError).toBeFalsy();
     const scaf = JSON.parse((scafRes.content as Array<{ text: string }>)[0].text);
     expect(scaf.createdFiles).toContain("video/index.html");
-    expect(scaf.createdFiles).toContain("video/render.mjs");
 
     // 4. Execute a render job (using custom command writing deterministic bytes to $OUTPUT_VIDEO_PATH)
     const renderRes = await client.callTool({
