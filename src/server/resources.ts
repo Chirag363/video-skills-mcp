@@ -84,7 +84,7 @@ export function registerResources(
     "videoskills://workspaces",
     {
       title: "Active Video Workspaces",
-      description: "List of active Case 1 (asset) and Case 2 (GitHub repo) video workspaces.",
+      description: "List of video workspaces.",
       mimeType: "application/json",
     },
     async (uri) => ({
