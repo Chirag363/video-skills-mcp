@@ -8,9 +8,14 @@ import express, { Request, Response, NextFunction } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { assertSafeToServe } from "../config.js";
+import { Agents, cleanUp } from "../server/agents.js";
+import { mediaType } from "../render/storage.js";
 import { AppContext, createMcpServer } from "../server/createMcpServer.js";
+import { RenderJob } from "../types.js";
 
 interface HttpSession {
+  ctx: AppContext;
   server: McpServer;
   transport: StreamableHTTPServerTransport;
   lastActivityAt: number;
@@ -20,13 +25,21 @@ function roundMb(bytes: number): number {
   return Math.round((bytes / (1024 * 1024)) * 10) / 10;
 }
 
-function checkBinaryAvailable(bin: string, args: string[] = ["-version"]): boolean {
-  try {
-    execFileSync(bin, args, { stdio: "ignore", timeout: 5000 });
-    return true;
-  } catch {
-    return false;
+const availableBinaries = new Map<string, boolean>();
+
+/** Checked once: /health is public, so it must stay cheap. */
+function checkBinaryAvailable(bin: string): boolean {
+  let available = availableBinaries.get(bin);
+  if (available === undefined) {
+    try {
+      execFileSync(bin, ["-version"], { stdio: "ignore", timeout: 5000 });
+      available = true;
+    } catch {
+      available = false;
+    }
+    availableBinaries.set(bin, available);
   }
+  return available;
 }
 
 function timingSafeEqualStr(a: string, b: string): boolean {
@@ -48,8 +61,9 @@ function createHttpAppWithCleanup(ctx: AppContext): {
   cleanup: () => Promise<void>;
 } {
   const app = express();
+  const agents = new Agents(ctx.config, ctx);
+  app.disable("x-powered-by");
   app.use(cors());
-  app.use(express.json({ limit: "32mb" }));
 
   const sessions = new Map<string, HttpSession>();
 
@@ -93,6 +107,7 @@ function createHttpAppWithCleanup(ctx: AppContext): {
 
   const cleanup = async (): Promise<void> => {
     clearInterval(sweepTimer);
+    clearInterval(cleanupTimer);
     const active = Array.from(sessions.entries());
     sessions.clear();
     await Promise.allSettled(
@@ -103,15 +118,11 @@ function createHttpAppWithCleanup(ctx: AppContext): {
     );
   };
 
-  const requireMcpAuth = (req: Request, res: Response, next: NextFunction): void => {
-    const configuredToken = ctx.config.authToken;
-    if (!configuredToken) {
-      next();
-      return;
-    }
-    const authHeader = req.headers.authorization || "";
-    const match = authHeader.match(/^Bearer\s+(.+)$/i);
-    if (!match || !timingSafeEqualStr(match[1], configuredToken)) {
+  const contextOf = (res: Response): AppContext => res.locals.ctx as AppContext;
+
+  const requireAuth = (req: Request, res: Response, next: NextFunction): void => {
+    const agent = agents.identify(req.headers.authorization);
+    if (!agent) {
       res.status(401).json({
         jsonrpc: "2.0",
         error: { code: -32001, message: "Unauthorized: valid Bearer token required." },
@@ -119,21 +130,43 @@ function createHttpAppWithCleanup(ctx: AppContext): {
       });
       return;
     }
+    res.locals.ctx = agent;
     next();
   };
+  // Bodies are parsed only after the key is checked.
+  const parseJson = express.json({ limit: "32mb" });
 
-  const verifyMediaToken = (req: Request, jobToken: string): boolean => {
-    const queryToken = typeof req.query.token === "string" ? req.query.token : "";
-    if (queryToken && timingSafeEqualStr(queryToken, jobToken)) return true;
-
-    // Also accept server auth token if configured
-    if (ctx.config.authToken) {
-      const authHeader = req.headers.authorization || "";
-      const match = authHeader.match(/^Bearer\s+(.+)$/i);
-      if (match && timingSafeEqualStr(match[1], ctx.config.authToken)) return true;
-    }
-    return false;
+  const findSession = (req: Request, res: Response): HttpSession | undefined => {
+    const session = sessions.get(String(req.headers["mcp-session-id"] ?? ""));
+    return session?.ctx === contextOf(res) ? session : undefined;
   };
+
+  /** The job behind a media link, when the link's token or the owner's key allows it. Sends the error otherwise. */
+  const authorizeJob = (req: Request, res: Response): RenderJob | undefined => {
+    const jobId = String(req.params.jobId);
+    const owner = agents.all().find((a) => a.renderJobs.findJob(jobId));
+    const token = typeof req.query.token === "string" ? req.query.token : "";
+    const job = owner?.renderJobs.getJob(jobId);
+    if (job && (timingSafeEqualStr(token, job.mediaToken) || agents.identify(req.headers.authorization) === owner)) {
+      return job;
+    }
+    res.status(403).send("Forbidden: unknown job or invalid token.");
+    return undefined;
+  };
+
+  const cleanUpAll = (): void => {
+    for (const agent of agents.all()) {
+      try {
+        const removed = cleanUp(agent);
+        if (removed) console.error(`[video-skills-mcp] Cleanup removed ${removed} old items`);
+      } catch (err) {
+        console.error("[video-skills-mcp] Cleanup failed:", err);
+      }
+    }
+  };
+  cleanUpAll();
+  const cleanupTimer = setInterval(cleanUpAll, 10 * 60_000);
+  cleanupTimer.unref();
 
   // Health & runtime capabilities endpoint
   app.get("/health", (_req, res) => {
@@ -146,19 +179,17 @@ function createHttpAppWithCleanup(ctx: AppContext): {
       transport: ctx.config.statelessHttp ? "streamable-http-stateless" : "streamable-http",
       nodeVersion: process.version,
       runtimes: {
-        ffmpeg: checkBinaryAvailable(ctx.config.ffmpegBin, ["-version"]),
-        ffprobe: checkBinaryAvailable(ctx.config.ffprobeBin, ["-version"]),
+        ffmpeg: checkBinaryAvailable(ctx.config.ffmpegBin),
+        ffprobe: checkBinaryAvailable(ctx.config.ffprobeBin),
         chromium: Boolean(ctx.config.chromiumBin && fs.existsSync(ctx.config.chromiumBin)),
-        chromiumPath: ctx.config.chromiumBin || null,
         cloudStorage: ctx.storage.isCloudUploadEnabled(),
       },
       counts: {
         installedSkills: ctx.registry.listInstalled().length,
-        workspaces: ctx.workspaces.listWorkspaces().length,
-        renderJobs: ctx.renderJobs.listJobs().length,
+        renderJobs: agents.all().reduce((n, a) => n + a.renderJobs.countJobs(), 0),
         activeSessions: sessions.size,
       },
-      renderQueue: ctx.renderJobs.getQueueStats(),
+      renderQueue: (agents.all()[0] ?? ctx).renderJobs.getQueueStats(),
       memoryMb: {
         rss: roundMb(mem.rss),
         heapUsed: roundMb(mem.heapUsed),
@@ -168,10 +199,10 @@ function createHttpAppWithCleanup(ctx: AppContext): {
   });
 
   // Streamable HTTP MCP endpoints: POST /mcp, GET /mcp, DELETE /mcp
-  app.post("/mcp", requireMcpAuth, async (req: Request, res: Response) => {
+  app.post("/mcp", requireAuth, parseJson, async (req: Request, res: Response) => {
     try {
       if (ctx.config.statelessHttp) {
-        const server = createMcpServer(ctx);
+        const server = createMcpServer(contextOf(res));
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
           enableJsonResponse: true,
@@ -186,9 +217,9 @@ function createHttpAppWithCleanup(ctx: AppContext): {
       }
 
       evictExpiredSessions();
-      const sessionId = req.headers["mcp-session-id"] as string | undefined;
-      if (sessionId && sessions.has(sessionId)) {
-        const existing = sessions.get(sessionId)!;
+      const sessionId = req.headers["mcp-session-id"];
+      const existing = findSession(req, res);
+      if (existing) {
         existing.lastActivityAt = Date.now();
         await existing.transport.handleRequest(req, res, req.body);
         return;
@@ -196,11 +227,11 @@ function createHttpAppWithCleanup(ctx: AppContext): {
 
       if (!sessionId && isInitializeRequest(req.body)) {
         evictOldestSessionIfFull();
-        const server = createMcpServer(ctx);
+        const server = createMcpServer(contextOf(res));
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => crypto.randomUUID(),
           onsessioninitialized: (id) => {
-            sessions.set(id, { server, transport, lastActivityAt: Date.now() });
+            sessions.set(id, { ctx: contextOf(res), server, transport, lastActivityAt: Date.now() });
           },
         });
 
@@ -234,45 +265,57 @@ function createHttpAppWithCleanup(ctx: AppContext): {
     }
   });
 
-  app.get("/mcp", requireMcpAuth, async (req: Request, res: Response) => {
+  app.get("/mcp", requireAuth, async (req: Request, res: Response) => {
     evictExpiredSessions();
-    const sessionId = req.headers["mcp-session-id"] as string | undefined;
-    if (!sessionId || !sessions.has(sessionId)) {
+    const existing = findSession(req, res);
+    if (!existing) {
       res.status(400).send("Invalid or missing mcp-session-id header.");
       return;
     }
-    const existing = sessions.get(sessionId)!;
     existing.lastActivityAt = Date.now();
     await existing.transport.handleRequest(req, res);
   });
 
-  app.delete("/mcp", requireMcpAuth, async (req: Request, res: Response) => {
-    const sessionId = req.headers["mcp-session-id"] as string | undefined;
-    if (!sessionId || !sessions.has(sessionId)) {
+  app.delete("/mcp", requireAuth, async (req: Request, res: Response) => {
+    const session = findSession(req, res);
+    if (!session) {
       res.status(400).send("Invalid or missing mcp-session-id header.");
       return;
     }
-    const session = sessions.get(sessionId)!;
     await session.transport.handleRequest(req, res);
-    sessions.delete(sessionId);
+    sessions.delete(String(req.headers["mcp-session-id"]));
     await session.server.close().catch(() => {});
   });
 
-  // Stream rendered MP4 with HTTP Range support
-  app.get("/media/:jobId/video.mp4", (req: Request, res: Response) => {
+  // Raw file upload, for the bridge that runs next to an agent. Bytes never pass through the model.
+  app.put("/v1/workspaces/:id/files/:name", requireAuth, async (req: Request, res: Response) => {
     try {
-      const job = ctx.renderJobs.getJob(String(req.params.jobId));
-      if (!verifyMediaToken(req, job.mediaToken)) {
-        res.status(403).send("Forbidden: invalid media token.");
-        return;
+      if (Number(req.headers["content-length"] ?? 0) > ctx.config.maxUploadBytes) {
+        throw new Error(`The file is larger than ${ctx.config.maxUploadBytes / 1024 ** 2} MB.`);
       }
-      if (!fs.existsSync(job.outputPath)) {
-        res.status(404).send("Rendered video not available yet.");
+      const role = req.headers["x-asset-role"] === "reference" ? "reference" : "asset";
+      const asset = await contextOf(res).workspaces.storeAsset(String(req.params.id), String(req.params.name), req, {
+        source: "upload",
+        role,
+      });
+      res.status(201).json(asset);
+    } catch (err) {
+      if (!res.headersSent) res.status(400).json({ message: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // Stream a job's result with HTTP Range support
+  app.get("/media/:jobId/:file", (req: Request, res: Response) => {
+    try {
+      const job = authorizeJob(req, res);
+      if (!job) return;
+      if (req.params.file !== path.basename(job.outputPath) || !fs.existsSync(job.outputPath)) {
+        res.status(404).send("That file does not exist or is not ready yet.");
         return;
       }
       const stat = fs.statSync(job.outputPath);
       const range = req.headers.range;
-      res.setHeader("Content-Type", "video/mp4");
+      res.setHeader("Content-Type", mediaType(job.outputPath));
       res.setHeader("Accept-Ranges", "bytes");
 
       if (range) {
@@ -300,18 +343,15 @@ function createHttpAppWithCleanup(ctx: AppContext): {
   // Serve extracted keyframe PNGs
   app.get("/media/:jobId/frames/:filename", (req: Request, res: Response) => {
     try {
-      const job = ctx.renderJobs.getJob(String(req.params.jobId));
-      if (!verifyMediaToken(req, job.mediaToken)) {
-        res.status(403).send("Forbidden: invalid media token.");
-        return;
-      }
+      const job = authorizeJob(req, res);
+      if (!job) return;
       const safeName = path.basename(String(req.params.filename));
-      const framePath = path.join(path.dirname(job.outputPath), "frames", safeName);
+      const framePath = job.keyframes.find((f) => f.filename === safeName)?.localPath ?? path.join(path.dirname(job.outputPath), "frames", safeName);
       if (!fs.existsSync(framePath)) {
         res.status(404).send("Keyframe not found.");
         return;
       }
-      res.setHeader("Content-Type", "image/png");
+      res.setHeader("Content-Type", mediaType(safeName));
       fs.createReadStream(framePath).pipe(res);
     } catch {
       res.status(404).send("Render job not found.");
@@ -321,13 +361,10 @@ function createHttpAppWithCleanup(ctx: AppContext): {
   // Lightweight HTML5 video preview page
   app.get("/preview/:jobId", (req: Request, res: Response) => {
     try {
-      const job = ctx.renderJobs.getJob(String(req.params.jobId));
-      if (!verifyMediaToken(req, job.mediaToken)) {
-        res.status(403).send("Forbidden: invalid media token.");
-        return;
-      }
+      const job = authorizeJob(req, res);
+      if (!job) return;
       const tokenQs = `?token=${encodeURIComponent(job.mediaToken)}`;
-      const videoSrc = `/media/${encodeURIComponent(job.id)}/video.mp4${tokenQs}`;
+      const videoSrc = `/media/${encodeURIComponent(job.id)}/${path.basename(job.outputPath)}${tokenQs}`;
       const framesHtml = job.keyframes
         .map(
           (f) => `
@@ -367,7 +404,7 @@ function createHttpAppWithCleanup(ctx: AppContext): {
   <div class="meta">Engine: ${job.engine} · Workspace: ${job.workspaceId} · ${meta}</div>
   <video controls autoplay loop playsinline src="${videoSrc}"></video>
   <div class="actions">
-    <a class="btn" href="${videoSrc}" download="${job.id}.mp4">Download MP4</a>
+    <a class="btn" href="${videoSrc}" download="${job.id}${path.extname(job.outputPath)}">Download</a>
     ${job.cloudUrl ? `<a class="btn" href="${job.cloudUrl}" target="_blank" rel="noreferrer">Open Cloud URL</a>` : ""}
   </div>
   ${framesHtml ? `<h2>QA Keyframes</h2><div class="frames">${framesHtml}</div>` : ""}
@@ -386,8 +423,9 @@ export function buildHttpApp(ctx: AppContext): express.Express {
 }
 
 export async function startHttpServer(ctx: AppContext): Promise<HttpServerHandle> {
+  assertSafeToServe({ ...ctx.config, transport: "http" });
   const { app, cleanup } = createHttpAppWithCleanup(ctx);
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const server = app.listen(ctx.config.port, ctx.config.host, () => {
       const addr = server.address();
       const boundPort = typeof addr === "object" && addr ? addr.port : ctx.config.port;
@@ -400,11 +438,13 @@ export async function startHttpServer(ctx: AppContext): Promise<HttpServerHandle
         port: boundPort,
         close: async () => {
           await cleanup();
+          server.closeAllConnections();
           await new Promise<void>((res, rej) => {
             server.close((err) => (err ? rej(err) : res()));
           });
         },
       });
     });
+    server.on("error", reject);
   });
 }
